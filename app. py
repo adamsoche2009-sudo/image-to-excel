@@ -1,1149 +1,222 @@
-import os
-import re
+import io
 import json
-from io import BytesIO
-from concurrent.futures import ThreadPoolExecutor
+import re
 
-import streamlit as st
-import streamlit.components.v1 as components
 import pandas as pd
-from PIL import Image
-from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
+import streamlit as st
 from google import genai
 from google.genai import types
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from PIL import Image, ImageOps
 
-
-# =========================================================
-# 1. APP CONFIGURATION
-# =========================================================
-
-st.set_page_config(
-    page_title="Pic2Excel AI",
-    page_icon="📊",
-    layout="wide"
-)
-
-try:
-    API_KEY = st.secrets.get("GEMINI_API_KEY", "")
-    MODEL = st.secrets.get("GEMINI_MODEL", "gemini-2.5-flash")
-except Exception:
-    API_KEY = os.getenv("GEMINI_API_KEY", "")
-    MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-
-executor = ThreadPoolExecutor(max_workers=2)
-
-
-# =========================================================
-# 2. DESIGN
-# =========================================================
-
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-
-html, body, [class*="css"] {
-    font-family: 'Inter', sans-serif;
-}
-.stApp {
-    background:
-        radial-gradient(circle at top right, #123b49 0%, transparent 35%),
-        linear-gradient(135deg, #07111f, #0c1929 60%, #07111f);
-    color: #edf5fa;
-}
-.block-container {
-    max-width: 1150px;
-    padding-top: 2rem;
-    padding-bottom: 3rem;
-}
-.hero {
-    padding: 30px;
-    border: 1px solid #24465a;
-    border-radius: 22px;
-    background: linear-gradient(120deg, #10283a, #102033);
-    margin-bottom: 25px;
-}
-.hero h1 {
-    font-size: 42px;
-    font-weight: 800;
-    margin-bottom: 5px;
-    color: #ffffff;
-}
-.hero p {
-    color: #a8c1d1;
-    font-size: 16px;
-}
-.small-note {
-    color: #9db5c6;
-    font-size: 13px;
-}
-div.stButton > button {
-    background: linear-gradient(90deg, #00b894, #00a6a6);
-    color: white;
-    border: none;
-    border-radius: 10px;
-    padding: 0.65rem 1.2rem;
-    font-weight: 700;
-    min-height: 45px;
-}
-div.stButton > button:hover {
-    background: #00cba5;
-    color: white;
-    border: none;
-}
-[data-testid="stFileUploader"] {
-    background: #102033;
-    border: 1px dashed #34718a;
-    border-radius: 15px;
-    padding: 15px;
-}
-h1, h2, h3 { color: #f2f8fc; }
-footer { visibility: hidden; }
-</style>
-""", unsafe_allow_html=True)
-
-
-# =========================================================
-# 3. HEADER
-# =========================================================
-
-st.markdown("""
-<div class="hero">
-    <h1>📊 Pic2Excel AI</h1>
-    <p>Turn pictures of tables into clean, editable Excel spreadsheets.</p>
-    <p class="small-note">Upload an image · Extract the table · Edit the data · Download Excel</p>
-</div>
-""", unsafe_allow_html=True)
-
-
-# =========================================================
-# 4. SESSION STATE
-# =========================================================
-
-defaults = {
-    "conversion_future": None,
-    "dataframe": None,
-    "amount_column": None,
-    "table_title": "Extracted Table",
-    "conversion_error": None,
-    "source_filename": "Pic2Excel_Result.xlsx",
-}
-
-for key, value in defaults.items():
-    if key not in st.session_state:
-        st.session_state[key] = value
-
-
-# =========================================================
-# 5. IMAGE EXTRACTION WITH GEMINI
-# =========================================================
-
-def extract_table(image_bytes, mime_type, api_key, model):
-    """Send an image to Gemini and extract its table as JSON."""
-    client = genai.Client(api_key=api_key)
-
-    prompt = """
-You are a careful table-extraction system.
-
-Extract the table in this image.
-
+MODELS = ["gemini-3.5-flash", "gemini-3.7-flash", "gemini-3.8-flash"]
+PROMPT = """You are an expert at turning images into clean Excel data.
+Look carefully at the image and extract ALL tables, lists and data in it.
 Rules:
-1. Do not invent missing figures or words.
-2. Preserve numbers and column headings accurately.
-3. Keep rows in their original order.
-4. If a cell is unreadable, use an empty string.
-5. Do not calculate or change original figures.
-6. Identify the main monetary/amount column if one exists.
-7. If no amount column exists, return null for amount_column.
-8. Return valid JSON only. No Markdown or explanation.
-
-Use exactly this structure:
-{
-  "title": "A short table title",
-  "headers": ["Column 1", "Column 2"],
-  "rows": [["Value 1", "Value 2"]],
-  "amount_column": "Exact amount column heading or null"
-}
-"""
-
-    image_part = types.Part.from_bytes(
-        data=image_bytes,
-        mime_type=mime_type
-    )
-
-    response = client.models.generate_content(
-        model=model,
-        contents=[prompt, image_part]
-    )
-
-    if not response.text:
-        raise ValueError("Gemini returned an empty response.")
-
-    result_text = response.text.strip()
-    result_text = re.sub(
-        r"^```(?:json)?\s*|\s*```$",
-        "",
-        result_text,
-        flags=re.IGNORECASE
-    ).strip()
-
-    # Recover JSON if the model adds text before or after it.
-    start = result_text.find("{")
-    end = result_text.rfind("}")
-    if start < 0 or end < start:
-        raise ValueError("The AI did not return valid JSON.")
-
-    result = json.loads(result_text[start:end + 1])
-
-    headers = result.get("headers", [])
-    rows = result.get("rows", [])
-
-    if not isinstance(headers, list) or not headers:
-        raise ValueError("No table headings were detected.")
-    if not isinstance(rows, list):
-        raise ValueError("The AI returned an unexpected table format.")
-
-    cleaned_headers = [str(h) for h in headers]
-    cleaned_rows = []
-
-    for row in rows:
-        if not isinstance(row, list):
-            continue
-        row = list(row[:len(cleaned_headers)])
-        row += [""] * (len(cleaned_headers) - len(row))
-        cleaned_rows.append([
-            "" if value is None else str(value)
-            for value in row
-        ])
-
-    dataframe = pd.DataFrame(
-        cleaned_rows,
-        columns=cleaned_headers
-    )
-
-    amount_column = result.get("amount_column")
-    if not isinstance(amount_column, str):
-        amount_column = None
-
-    return {
-        "dataframe": dataframe,
-        "title": str(result.get("title") or "Extracted Table"),
-        "amount_column": amount_column,
-    }
+- Copy text and numbers exactly. Do not invent, guess or skip anything.
+- Keep the original column order and row order.
+- Write numbers as plain JSON numbers (no currency symbols or thousands separators).
+  If there is a currency or unit, put it in the column header.
+- Keep dates and codes as text exactly as shown.
+- If the image has several tables, make one sheet per table.
+- If there is no clear table, organise the content into sensible columns.
+Reply ONLY with JSON in this shape:
+{"sheets":[{"name":"Sheet name","headers":["Col1","Col2"],"rows":[["a",1],["b",2]]}]}"""
 
 
-# =========================================================
-# 6. SMART AMOUNT COLUMN DETECTION AND CALCULATION
-# =========================================================
-
-def find_amount_column(dataframe, ai_column=None):
-    """Use the AI's heading first, then common amount-heading names."""
-    columns = list(dataframe.columns)
-
-    if ai_column:
-        for column in columns:
-            if str(column).strip().casefold() == ai_column.strip().casefold():
-                return column
-
-    patterns = [
-        r"\bamount\b", r"\btotal\b", r"\bprice\b", r"\bcost\b",
-        r"\bbalance\b", r"\bpaid\b", r"\bpayment\b", r"\bnaira\b",
-        r"\bvalue\b", r"\bsum\b", r"\bfee\b", r"\bcharge\b", "₦"
-    ]
-
-    for column in columns:
-        heading = str(column).casefold()
-        if any(re.search(pattern, heading) for pattern in patterns):
-            return column
-
-    return None
-
-
-def number_value(value):
-    """Convert common currency strings into numbers."""
-    if value is None or pd.isna(value):
-        return None
-
-    if isinstance(value, (int, float)):
-        return float(value)
-
-    text = str(value).strip()
-    if not text:
-        return None
-
-    negative = text.startswith("(") and text.endswith(")")
-    text = text.strip("()")
-    text = re.sub(r"(?i)NGN|N|₦|[$£€,\s]", "", text)
-
-    try:
-        number = float(text)
-        return -number if negative else number
-    except ValueError:
-        return None
-
-
-def calculate_amount_total(dataframe, amount_column):
-    if amount_column is None or amount_column not in dataframe.columns:
-        return None
-
-    numbers = [
-        number_value(value)
-        for value in dataframe[amount_column]
-    ]
-    numbers = [value for value in numbers if value is not None]
-
-    return sum(numbers) if numbers else None
-
-
-# =========================================================
-# 7. EXCEL GENERATION
-# =========================================================
-
-def build_excel(dataframe, title, amount_column):
-    output = BytesIO()
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "Extracted Data"
-
-    headers = list(dataframe.columns)
-    last_column = max(1, len(headers))
-
-    sheet.merge_cells(
-        start_row=1, start_column=1,
-        end_row=1, end_column=last_column
-    )
-    title_cell = sheet.cell(row=1, column=1, value=title)
-    title_cell.font = Font(bold=True, size=16, color="FFFFFF")
-    title_cell.fill = PatternFill("solid", fgColor="123B50")
-    title_cell.alignment = Alignment(horizontal="center")
-
-    for column_index, heading in enumerate(headers, start=1):
-        cell = sheet.cell(row=3, column=column_index, value=str(heading))
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="087F8C")
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    for row_index, row in enumerate(
-        dataframe.itertuples(index=False, name=None),
-        start=4
-    ):
-        for column_index, value in enumerate(row, start=1):
-            if pd.isna(value):
-                value = ""
-
-            # Store values in the amount column as numbers so Excel SUM works.
-            if amount_column in headers and headers[column_index - 1] == amount_column:
-                parsed = number_value(value)
-                if parsed is not None:
-                    value = parsed
-
-            cell = sheet.cell(
-                row=row_index,
-                column=column_index,
-                value=value
+def extract(image):
+    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"], http_options=types.HttpOptions(timeout=90000))
+    last_error = None
+    for model in MODELS:
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=[image, PROMPT],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json", temperature=0
+                ),
             )
-            cell.alignment = Alignment(vertical="center")
+            data = json.loads(response.text)
+            if not data.get("sheets"):
+                raise ValueError("No data found in the image.")
+            return data
+        except Exception as e:
+            last_error = e
+    raise last_error
 
-            # Keep untrusted text from being interpreted as an Excel formula.
-            if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
-                cell.value = "'" + value
 
-    if amount_column in headers:
-        amount_index = headers.index(amount_column) + 1
-        first_data_row = 4
-        last_data_row = 3 + len(dataframe)
-        total_row = last_data_row + 1
-
-        label_index = 1 if amount_index != 1 else (2 if len(headers) > 1 else None)
-
-        if label_index is not None:
-            sheet.cell(row=total_row, column=label_index, value="TOTAL")
-
-        formula_cell = sheet.cell(row=total_row, column=amount_index)
-        if len(dataframe) > 0:
-            letter = get_column_letter(amount_index)
-            formula_cell.value = f"=SUM({letter}{first_data_row}:{letter}{last_data_row})"
+def unique_headers(headers):
+    seen, out = {}, []
+    for n, h in enumerate(headers, 1):
+        h = str(h).strip() or f"Column {n}"
+        if h in seen:
+            seen[h] += 1
+            h = f"{h} ({seen[h]})"
         else:
-            formula_cell.value = 0
-
-        formula_cell.font = Font(bold=True, color="00875A")
-        formula_cell.number_format = '#,##0.00'
-
-        for cell in sheet[total_row]:
-            cell.fill = PatternFill("solid", fgColor="D9F3E8")
-            cell.font = Font(bold=True)
-
-    thin_border = Border(
-        bottom=Side(style="thin", color="D5E0E8")
-    )
-    for row in sheet.iter_rows():
-        for cell in row:
-            cell.border = thin_border
-
-    for column_index, heading in enumerate(headers, start=1):
-        letter = get_column_letter(column_index)
-        values = [str(heading)]
-        values.extend(
-            str(value)
-            for value in dataframe.iloc[:, column_index - 1]
-            if not pd.isna(value)
-        )
-        max_length = max([len(value) for value in values] + [12])
-        sheet.column_dimensions[letter].width = min(max_length + 4, 35)
-
-    sheet.freeze_panes = "A4"
-    if headers and len(dataframe):
-        sheet.auto_filter.ref = (
-            f"A3:{get_column_letter(len(headers))}{3 + len(dataframe)}"
-        )
-
-    workbook.save(output)
-    output.seek(0)
-    return output
-# =========================================================
-# 8. IMAGE UPLOAD
-# =========================================================
-
-st.markdown("## 1. Upload your table")
-
-uploaded_file = st.file_uploader(
-    "Choose a picture of a table",
-    type=["png", "jpg", "jpeg", "webp"],
-    help="Use a clear picture for better extraction."
-)
-
-if uploaded_file:
-    try:
-        image = Image.open(uploaded_file)
-        col1, col2 = st.columns(2)
-
-        with col1:
-            st.image(
-                image,
-                caption="Your uploaded image",
-                use_container_width=True
-            )
-
-        with col2:
-            st.markdown("### Image information")
-            st.write("**Filename:**", uploaded_file.name)
-            st.write("**Format:**", image.format)
-            st.write("**Dimensions:**", f"{image.width} × {image.height}")
-
-        if st.button("✨ Convert image to Excel", use_container_width=True):
-            if not API_KEY:
-                st.error(
-                    "Gemini API key not found. Add GEMINI_API_KEY "
-                    "to your Streamlit secrets."
-                )
-            else:
-                st.session_state.conversion_error = None
-                st.session_state.dataframe = None
-                st.session_state.amount_column = None
-                st.session_state.conversion_future = executor.submit(
-                    extract_table,
-                    uploaded_file.getvalue(),
-                    uploaded_file.type or "image/jpeg",
-                    API_KEY,
-                    MODEL
-                )
-                st.session_state.source_filename = (
-                    os.path.splitext(uploaded_file.name)[0] + "_Excel.xlsx"
-                )
-    except Exception as error:
-        st.error(f"Could not open this image: {error}")
+            seen[h] = 1
+        out.append(h)
+    return out
 
 
-# =========================================================
-# 9. BACKGROUND CONVERSION AND RESULTS
-# =========================================================
+def make_df(sheet):
+    headers = list(sheet.get("headers") or [])
+    rows = [list(r) for r in (sheet.get("rows") or [])]
+    width = max([len(headers)] + [len(r) for r in rows])
+    headers = unique_headers(headers + [""] * (width - len(headers)))
+    fixed = []
+    for r in rows:
+        r = r + [None] * (width - len(r))
+        fixed.append(["" if v is None else str(v) for v in r])
+    return pd.DataFrame(fixed, columns=headers)
 
-st.markdown("## 2. Extracted spreadsheet")
+
+def to_cell(v):
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return None
+    v = str(v).strip()
+    if v == "":
+        return None
+    digits = v.lstrip("-")
+    if re.fullmatch(r"-?\d+", v) and not (len(digits) > 1 and digits.startswith("0")):
+        return int(v)
+    if re.fullmatch(r"-?\d+\.\d+", v):
+        return float(v)
+    return v
 
 
-@st.fragment(run_every="1s")
-def conversion_panel():
-    future = st.session_state.conversion_future
+def build_excel(sheets):
+    wb = Workbook()
+    wb.remove(wb.active)
+    thin = Side(style="thin", color="BFBFBF")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    head_fill = PatternFill("solid", start_color="1F4E78")
+    for i, s in enumerate(sheets, 1):
+        name = "".join(c for c in str(s["name"] or "") if c not in '[]:*?/\\')[:31]
+        ws = wb.create_sheet(name or f"Sheet{i}")
+        df = s["df"]
+        ws.append(list(df.columns))
+        for row in df.itertuples(index=False):
+            ws.append([to_cell(v) for v in row])
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = head_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for row in ws.iter_rows():
+            for cell in row:
+                cell.border = border
+        for col in ws.columns:
+            longest = max(len(str(c.value)) if c.value is not None else 0 for c in col)
+            ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(longest + 2, 10), 50)
+        ws.freeze_panes = None
+        if ws.max_row > 1:
+            ws.auto_filter.ref = ws.dimensions
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
 
-    if future is not None:
-        if not future.done():
-            st.info(
-                "⏳ Pic2Excel AI is reading your image. "
-                "You can play a game below while it works."
-            )
-            st.progress(0.5)
-        else:
+def build_excel(sheets):
+    wb = Workbook()
+    wb.remove(wb.active)
+    thin = Side(style="thin", color="BFBFBF")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    head_fill = PatternFill("solid", start_color="1F4E78")
+    total_fill = PatternFill("solid", start_color="DDEBF7")
+    for i, s in enumerate(sheets, 1):
+        name = "".join(c for c in str(s["name"] or "") if c not in '[]:*?/\\')[:31]
+        ws = wb.create_sheet(name or f"Sheet{i}")
+        df = s["df"]
+        ws.append(list(df.columns))
+        for row in df.itertuples(index=False):
+            ws.append([to_cell(v) for v in row])
+        last = ws.max_row
+        ncols = ws.max_column
+        for cell in ws[1]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = head_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for col in ws.columns:
+            longest = max(len(str(c.value)) if c.value is not None else 0 for c in col)
+            ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(longest + 2, 10), 50)
+        if last > 1:
+            sum_cols = []
+            for c in range(1, ncols + 1):
+                vals = [ws.cell(r, c).value for r in range(2, last + 1)]
+                nums = [v for v in vals if v is not None]
+                is_num = len(nums) > 0 and all(isinstance(v, (int, float)) for v in nums)
+                is_serial = vals == list(range(1, len(vals) + 1))
+                if is_num and not is_serial:
+                    sum_cols.append(c)
+            if sum_cols:
+                t = last + 1
+                others = [c for c in range(1, ncols + 1) if c not in sum_cols]
+                if others:
+                    ws.cell(t, others[0], "TOTAL")
+                for c in sum_cols:
+                    letter = get_column_letter(c)
+                    ws.cell(t, c, f"=SUM({letter}2:{letter}{last})")
+                    has_float = any(isinstance(ws.cell(r, c).value, float) for r in range(2, last + 1))
+                    fmt = "#,##0.00" if has_float else "#,##0"
+                    for r in range(2, t + 1):
+                        ws.cell(r, c).number_format = fmt
+                    width = ws.column_dimensions[letter].width or 10
+                    ws.column_dimensions[letter].width = max(width, 16)
+                for c in range(1, ncols + 1):
+                    cell = ws.cell(t, c)
+                    cell.font = Font(bold=True)
+                    cell.fill = total_fill
+        for row in ws.iter_rows():
+            for cell in row:
+                cell.border = border
+        ws.freeze_panes = None
+        if last > 1:
+            ws.auto_filter.ref = f"A1:{get_column_letter(ncols)}{last}"
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    return buffer.getvalue()
+
+
+st.set_page_config(page_title="Image to Excel", page_icon="📊")
+st.title("📊 Image to Excel")
+st.write("Upload a photo or screenshot of a table, list, receipt or notes.")
+
+file = st.file_uploader("Choose an image", type=["png", "jpg", "jpeg", "webp"])
+
+if file:
+    key = f"{file.name}-{file.size}"
+    if st.session_state.get("file_key") != key:
+        st.session_state.pop("result", None)
+        st.session_state["file_key"] = key
+
+    image = ImageOps.exif_transpose(Image.open(file)).convert("RGB")
+    image.thumbnail((2400, 2400))
+    st.image(image)
+
+    if st.button("Convert to Excel", type="primary"):
+        with st.spinner("Reading your image..."):
             try:
-                result = future.result()
-                st.session_state.dataframe = result["dataframe"]
-                st.session_state.table_title = result["title"]
-                st.session_state.amount_column = find_amount_column(
-                    result["dataframe"],
-                    result["amount_column"]
-                )
-                st.session_state.conversion_error = None
-            except Exception as error:
-                st.session_state.conversion_error = str(error)
-            finally:
-                st.session_state.conversion_future = None
+                st.session_state["result"] = extract(image)
+                st.session_state["run"] = st.session_state.get("run", 0) + 1
+            except Exception as e:
+                st.error(f"Could not read the image: {e}")
 
-    if st.session_state.conversion_error:
-        st.error("Conversion failed: " + st.session_state.conversion_error)
-
-    dataframe = st.session_state.dataframe
-
-    if dataframe is not None:
-        st.success("Your table has been extracted.")
-        st.markdown(f"### {st.session_state.table_title}")
-
-        amount_column = st.session_state.amount_column
-        if amount_column:
-            total = calculate_amount_total(dataframe, amount_column)
-            if total is not None:
-                st.metric(
-                    f"Calculated total — {amount_column}",
-                    f"{total:,.2f}"
-                )
-            else:
-                st.warning(
-                    "An amount heading was found, but no readable "
-                    "numeric values were detected."
-                )
-        else:
-            st.info(
-                "No amount column was identified, so automatic "
-                "total calculation was skipped."
+    if "result" in st.session_state:
+        st.success("Check the table below. You can fix any cell, then download.")
+        edited = []
+        for i, s in enumerate(st.session_state["result"]["sheets"]):
+            st.subheader(s.get("name") or f"Sheet {i + 1}")
+            df = st.data_editor(
+                make_df(s),
+                num_rows="dynamic",
+                key=f"sheet_{st.session_state['run']}_{i}",
             )
-
-        st.markdown("### Edit your extracted data")
-        edited_dataframe = st.data_editor(
-            dataframe,
-            num_rows="dynamic",
-            use_container_width=True,
-            key="pic2excel_editor"
-        )
-        st.session_state.dataframe = edited_dataframe
-
-        excel_file = build_excel(
-            edited_dataframe,
-            st.session_state.table_title,
-            amount_column
-        )
-
+            edited.append({"name": s.get("name"), "df": df})
         st.download_button(
-            label="⬇️ Download Excel spreadsheet",
-            data=excel_file,
-            file_name=st.session_state.source_filename,
+            "⬇️ Download Excel file",
+            data=build_excel(edited),
+            file_name="converted.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True
         )
-
-
-conversion_panel()
-
-
-# =========================================================
-# 10. ARCADE GAMES: SNAKE, TETRIS, SPACE INVADERS
-# =========================================================
-
-ARCADE_HTML = r"""
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="UTF-8">
-<style>
-* { box-sizing: border-box; }
-body {
-    margin: 0;
-    background: #0c1929;
-    color: #edf5fa;
-    font-family: Arial, sans-serif;
-}
-.wrapper {
-    padding: 12px;
-    border: 1px solid #24465a;
-    border-radius: 16px;
-    background: #102033;
-}
-.top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-bottom: 10px;
-}
-select, button {
-    background: #17364a;
-    color: white;
-    border: 1px solid #34718a;
-    padding: 9px 12px;
-    border-radius: 8px;
-    font-weight: bold;
-    cursor: pointer;
-}
-button:hover, select:hover { background: #087f8c; }
-canvas {
-    display: block;
-    width: 100%;
-    max-width: 600px;
-    height: auto;
-    margin: auto;
-    background: #07111f;
-    border: 1px solid #24465a;
-    border-radius: 10px;
-    outline: none;
-    touch-action: none;
-}
-.controls {
-    text-align: center;
-    color: #a8c1d1;
-    font-size: 13px;
-    margin-top: 10px;
-}
-.score { color: #00d6ae; font-weight: bold; }
-.mobile-controls {
-    display: flex;
-    justify-content: center;
-    gap: 8px;
-    margin-top: 10px;
-    flex-wrap: wrap;
-}
-.mobile-controls button { min-width: 48px; }
-</style>
-</head>
-<body>
-<div class="wrapper">
-    <div class="top">
-        <select id="gameSelect" aria-label="Choose game">
-            <option value="snake">Snake</option>
-            <option value="tetris">Tetris</option>
-            <option value="space">Space Invaders</option>
-        </select>
-        <div>Score: <span class="score" id="score">0</span></div>
-        <div>
-            <button id="startBtn">Start / Restart</button>
-            <button id="pauseBtn">Pause</button>
-        </div>
-    </div>
-
-    <canvas id="game" width="600" height="360" tabindex="0"></canvas>
-
-    <div class="mobile-controls" id="mobileControls">
-        <button data-key="left">◀</button>
-        <button data-key="up">▲</button>
-        <button data-key="down">▼</button>
-        <button data-key="right">▶</button>
-        <button data-key="fire">Fire</button>
-    </div>
-
-    <div class="controls" id="instructions">
-        Snake: Arrow keys or WASD
-    </div>
-</div>
-
-<script>
-"use strict";
-
-const canvas = document.getElementById("game");
-const ctx = canvas.getContext("2d");
-const scoreBox = document.getElementById("score");
-const select = document.getElementById("gameSelect");
-const instructions = document.getElementById("instructions");
-
-let mode = "snake";
-let running = false;
-let over = false;
-let score = 0;
-let lastTime = 0;
-let accumulator = 0;
-let keys = Object.create(null);
-
-let snake = [];
-let direction = {x: 1, y: 0};
-let nextDirection = {x: 1, y: 0};
-let food = {x: 10, y: 8};
-
-let board = [];
-let piece = null;
-
-let player = {x: 280};
-let invaders = [];
-let bullets = [];
-let enemyDirection = 1;
-let shootTimer = 0;
-
-function setScore(value) {
-    score = value;
-    scoreBox.textContent = String(score);
-}
-
-function randomFood() {
-    let position;
-    do {
-        position = {
-            x: Math.floor(Math.random() * 30),
-            y: Math.floor(Math.random() * 18)
-        };
-    } while (snake.some(part =>
-        part.x === position.x && part.y === position.y
-    ));
-    food = position;
-}
-
-const SHAPES = [
-    [[1,1,1,1]],
-    [[1,1],[1,1]],
-    [[0,1,0],[1,1,1]],
-    [[1,0,0],[1,1,1]],
-    [[0,0,1],[1,1,1]],
-    [[1,1,0],[0,1,1]],
-    [[0,1,1],[1,1,0]]
-];
-
-function spawnPiece() {
-    const chosen = SHAPES[Math.floor(Math.random() * SHAPES.length)];
-    piece = {
-        shape: chosen.map(row => row.slice()),
-        x: Math.floor((10 - chosen[0].length) / 2),
-        y: 0
-    };
-    if (collides(piece.x, piece.y, piece.shape)) {
-        gameOver();
-    }
-}
-
-function collides(x, y, shape) {
-    for (let row = 0; row < shape.length; row++) {
-        for (let col = 0; col < shape[row].length; col++) {
-            if (!shape[row][col]) continue;
-            const nx = x + col;
-            const ny = y + row;
-            if (
-                nx < 0 || nx >= 10 || ny >= 20 ||
-                (ny >= 0 && board[ny][nx])
-            ) return true;
-        }
-    }
-    return false;
-}
-
-function rotateShape(shape) {
-    return shape[0].map((_, index) =>
-        shape.map(row => row[index]).reverse()
-    );
-}
-
-function lockPiece() {
-    piece.shape.forEach((row, y) => {
-        row.forEach((value, x) => {
-            if (value && piece.y + y >= 0) {
-                board[piece.y + y][piece.x + x] = 1;
-            }
-        });
-    });
-
-    let cleared = 0;
-    board = board.filter(row => {
-        if (row.every(Boolean)) {
-            cleared++;
-            return false;
-        }
-        return true;
-    });
-
-    while (board.length < 20) board.unshift(Array(10).fill(0));
-    if (cleared) setScore(score + cleared * 100);
-    spawnPiece();
-}
-
-function resetSpace() {
-    player = {x: 280};
-    bullets = [];
-    enemyDirection = 1;
-    shootTimer = 0;
-    invaders = [];
-
-    for (let row = 0; row < 3; row++) {
-        for (let col = 0; col < 8; col++) {
-            invaders.push({
-                x: 65 + col * 60,
-                y: 45 + row * 42,
-                alive: true
-            });
-        }
-    }
-}
-function startGame() {
-    mode = select.value;
-    running = true;
-    over = false;
-    accumulator = 0;
-    lastTime = 0;
-    keys = Object.create(null);
-    setScore(0);
-
-    if (mode === "snake") {
-        snake = [
-            {x: 8, y: 9},
-            {x: 7, y: 9},
-            {x: 6, y: 9}
-        ];
-        direction = {x: 1, y: 0};
-        nextDirection = {x: 1, y: 0};
-        randomFood();
-        instructions.textContent =
-            "Snake: Arrow keys or WASD. On phones, use the buttons.";
-    } else if (mode === "tetris") {
-        board = Array.from({length: 20}, () => Array(10).fill(0));
-        piece = null;
-        spawnPiece();
-        instructions.textContent =
-            "Tetris: ← → move · ↑ rotate · ↓ soft drop · Space hard drop.";
-    } else {
-        resetSpace();
-        instructions.textContent =
-            "Space Invaders: ← → or A/D to move · Space or Fire to shoot.";
-    }
-
-    canvas.focus();
-    draw();
-}
-
-function gameOver() {
-    running = false;
-    over = true;
-    draw();
-}
-
-function drawBackground() {
-    ctx.fillStyle = "#07111f";
-    ctx.fillRect(0, 0, 600, 360);
-}
-
-function drawText(text, x, y, size) {
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "bold " + size + "px Arial";
-    ctx.textAlign = "center";
-    ctx.fillText(text, x, y);
-}
-
-function drawSnake() {
-    drawBackground();
-    snake.forEach((part, index) => {
-        ctx.fillStyle = index === 0 ? "#00e0a4" : "#087f8c";
-        ctx.fillRect(part.x * 20 + 1, part.y * 20 + 1, 18, 18);
-    });
-    ctx.fillStyle = "#ff6b6b";
-    ctx.fillRect(food.x * 20 + 3, food.y * 20 + 3, 14, 14);
-}
-
-function drawTetris() {
-    drawBackground();
-    const size = 18;
-    const left = 210;
-
-    for (let y = 0; y < 20; y++) {
-        for (let x = 0; x < 10; x++) {
-            ctx.strokeStyle = "#17364a";
-            ctx.strokeRect(left + x * size, y * size, size, size);
-            if (board[y][x]) {
-                ctx.fillStyle = "#00b894";
-                ctx.fillRect(
-                    left + x * size + 1, y * size + 1,
-                    size - 2, size - 2
-                );
-            }
-        }
-    }
-
-    if (piece) {
-        piece.shape.forEach((row, y) => {
-            row.forEach((value, x) => {
-                if (value) {
-                    ctx.fillStyle = "#00d6ae";
-                    ctx.fillRect(
-                        left + (piece.x + x) * size + 1,
-                        (piece.y + y) * size + 1,
-                        size - 2, size - 2
-                    );
-                }
-            });
-        });
-    }
-}
-
-function drawSpace() {
-    drawBackground();
-    ctx.fillStyle = "#00d6ae";
-    ctx.fillRect(player.x, 325, 40, 18);
-
-    invaders.forEach(enemy => {
-        if (!enemy.alive) return;
-        ctx.fillStyle = "#ffcc66";
-        ctx.fillRect(enemy.x, enemy.y, 24, 17);
-        ctx.fillRect(enemy.x + 4, enemy.y - 4, 16, 4);
-    });
-
-    ctx.fillStyle = "#ffffff";
-    bullets.forEach(bullet => {
-        ctx.fillRect(bullet.x, bullet.y, 4, 10);
-    });
-}
-
-function draw() {
-    if (mode === "snake") drawSnake();
-    else if (mode === "tetris") drawTetris();
-    else drawSpace();
-
-    if (over) {
-        ctx.fillStyle = "rgba(0,0,0,0.75)";
-        ctx.fillRect(0, 0, 600, 360);
-        drawText("GAME OVER", 300, 165, 32);
-        drawText("Press Start / Restart to play again", 300, 205, 16);
-    } else if (!running) {
-        ctx.fillStyle = "rgba(0,0,0,0.5)";
-        ctx.fillRect(0, 0, 600, 360);
-        drawText("PAUSED", 300, 185, 30);
-    }
-}
-
-function updateSnake() {
-    direction = nextDirection;
-    const head = {
-        x: snake[0].x + direction.x,
-        y: snake[0].y + direction.y
-    };
-    const eating = head.x === food.x && head.y === food.y;
-    const bodyToCheck = eating ? snake : snake.slice(0, -1);
-
-    if (
-        head.x < 0 || head.x >= 30 ||
-        head.y < 0 || head.y >= 18 ||
-        bodyToCheck.some(part => part.x === head.x && part.y === head.y)
-    ) {
-        gameOver();
-        return;
-    }
-
-    snake.unshift(head);
-    if (eating) {
-        setScore(score + 10);
-        randomFood();
-    } else {
-        snake.pop();
-    }
-}
-
-function updateTetris() {
-    if (!piece) return;
-    if (collides(piece.x, piece.y + 1, piece.shape)) {
-        lockPiece();
-    } else {
-        piece.y++;
-    }
-}
-
-function updateSpace(dt) {
-    if (keys.ArrowLeft || keys.a || keys.A) player.x -= 5;
-    if (keys.ArrowRight || keys.d || keys.D) player.x += 5;
-    player.x = Math.max(0, Math.min(560, player.x));
-
-    shootTimer += dt;
-    if ((keys.Space || keys.fire) && shootTimer > 280) {
-        bullets.push({x: player.x + 18, y: 315});
-        shootTimer = 0;
-    }
-
-    bullets.forEach(bullet => bullet.y -= 7);
-    bullets = bullets.filter(bullet => bullet.y > -10);
-
-    let hitEdge = false;
-    invaders.forEach(enemy => {
-        if (!enemy.alive) return;
-        enemy.x += enemyDirection * 1.1;
-        if (enemy.x > 570 || enemy.x < 5) hitEdge = true;
-    });
-
-    if (hitEdge) {
-        enemyDirection *= -1;
-        invaders.forEach(enemy => {
-            if (enemy.alive) enemy.y += 12;
-        });
-    }
-
-    bullets.forEach(bullet => {
-        invaders.forEach(enemy => {
-            if (
-                enemy.alive &&
-                bullet.x >= enemy.x && bullet.x <= enemy.x + 24 &&
-                bullet.y >= enemy.y && bullet.y <= enemy.y + 20
-            ) {
-                enemy.alive = false;
-                bullet.y = -20;
-                setScore(score + 10);
-            }
-        });
-    });
-
-    if (invaders.every(enemy => !enemy.alive)) {
-        resetSpace();
-    }
-
-    if (invaders.some(enemy => enemy.alive && enemy.y > 300)) {
-        gameOver();
-    }
-}
-
-function update(dt) {
-    accumulator += dt;
-
-    if (mode === "snake" && accumulator >= 125) {
-        updateSnake();
-        accumulator = 0;
-    } else if (mode === "tetris" && accumulator >= 550) {
-        updateTetris();
-        accumulator = 0;
-    } else if (mode === "space") {
-        updateSpace(dt);
-    }
-}
-
-function loop(timestamp) {
-    const dt = lastTime ? Math.min(timestamp - lastTime, 50) : 0;
-    lastTime = timestamp;
-    if (running) update(dt);
-    draw();
-    requestAnimationFrame(loop);
-}
-
-function handleKeyDown(event) {
-    const key = event.key;
-    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(key)) {
-        event.preventDefault();
-    }
-    keys[key] = true;
-
-    if (mode === "snake") {
-        if ((key === "ArrowUp" || key === "w" || key === "W") && direction.y !== 1)
-            nextDirection = {x: 0, y: -1};
-        if ((key === "ArrowDown" || key === "s" || key === "S") && direction.y !== -1)
-            nextDirection = {x: 0, y: 1};
-        if ((key === "ArrowLeft" || key === "a" || key === "A") && direction.x !== 1)
-            nextDirection = {x: -1, y: 0};
-        if ((key === "ArrowRight" || key === "d" || key === "D") && direction.x !== -1)
-            nextDirection = {x: 1, y: 0};
-    }
-
-    if (mode === "tetris" && running && piece) {
-        if (key === "ArrowLeft" && !collides(piece.x - 1, piece.y, piece.shape))
-            piece.x--;
-        if (key === "ArrowRight" && !collides(piece.x + 1, piece.y, piece.shape))
-            piece.x++;
-        if (key === "ArrowUp") {
-            const rotated = rotateShape(piece.shape);
-            if (!collides(piece.x, piece.y, rotated)) piece.shape = rotated;
-        }
-        if (key === "ArrowDown") updateTetris();
-        if (key === " ") {
-            while (!collides(piece.x, piece.y + 1, piece.shape)) piece.y++;
-            lockPiece();
-        }
-    }
-}
-
-document.addEventListener("keydown", handleKeyDown);
-document.addEventListener("keyup", event => {
-    keys[event.key] = false;
-});
-
-document.getElementById("startBtn").addEventListener("click", startGame);
-document.getElementById("pauseBtn").addEventListener("click", () => {
-    if (!over) {
-        running = !running;
-        canvas.focus();
-        draw();
-    }
-});
-select.addEventListener("change", startGame);
-
-document.querySelectorAll("[data-key]").forEach(button => {
-    const key = button.dataset.key;
-    button.addEventListener("pointerdown", event => {
-        event.preventDefault();
-        if (mode === "snake") {
-            if (key === "up" && direction.y !== 1) nextDirection = {x: 0, y: -1};
-            if (key === "down" && direction.y !== -1) nextDirection = {x: 0, y: 1};
-            if (key === "left" && direction.x !== 1) nextDirection = {x: -1, y: 0};
-            if (key === "right" && direction.x !== -1) nextDirection = {x: 1, y: 0};
-        } else if (mode === "space") {
-            if (key === "left") keys.ArrowLeft = true;
-            if (key === "right") keys.ArrowRight = true;
-            if (key === "fire") keys.fire = true;
-        } else if (mode === "tetris" && piece) {
-            if (key === "left" && !collides(piece.x - 1, piece.y, piece.shape)) piece.x--;
-            if (key === "right" && !collides(piece.x + 1, piece.y, piece.shape)) piece.x++;
-            if (key === "up") {
-                const rotated = rotateShape(piece.shape);
-                if (!collides(piece.x, piece.y, rotated)) piece.shape = rotated;
-            }
-            if (key === "down") updateTetris();
-        }
-        draw();
-    });
-    button.addEventListener("pointerup", () => {
-        if (key === "left") {
-            keys.ArrowLeft = false;
-            keys.ArrowRight = false;
-        }
-        if (key === "right") keys.ArrowRight = false;
-        if (key === "fire") keys.fire = false;
-    });
-    button.addEventListener("pointerleave", () => {
-        keys.ArrowLeft = false;
-        keys.ArrowRight = false;
-        keys.fire = false;
-    });
-});
-
-startGame();
-requestAnimationFrame(loop);
-</script>
-</body>
-</html>
-"""
-
-
-# =========================================================
-# 11. ARCADE DISPLAY
-# =========================================================
-
-st.markdown("---")
-st.markdown("## 3. Play while Pic2Excel works")
-st.markdown(
-    "Choose Snake, Tetris, or Space Invaders. "
-    "The games run locally in the page and need no extra Python package."
-)
-
-components.html(
-    ARCADE_HTML,
-    height=500,
-    scrolling=False
-)
-
-
-# =========================================================
-# 12. FOOTER
-# =========================================================
-
-st.markdown("---")
-st.markdown("""
-<div style="text-align:center; padding:15px;">
-    <h3>Pic2Excel AI</h3>
-    <p style="color:#9db5c6;">Making table digitisation easier.</p>
-    <p style="color:#68879b; font-size:12px;">
-        Always review extracted figures before relying on the result.
-    </p>
-</div>
-""", unsafe_allow_html=True)
+st.divider()
+st.caption("© 2026 Created by Daniel Oche Adams")
