@@ -1,222 +1,601 @@
+
 import io
 import json
 import re
 
 import pandas as pd
 import streamlit as st
+
 from google import genai
 from google.genai import types
+
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
 from PIL import Image, ImageOps
 
-MODELS = ["gemini-3.5-flash", "gemini-3.7-flash", "gemini-3.8-flash"]
-PROMPT = """You are an expert at turning images into clean Excel data.
-Look carefully at the image and extract ALL tables, lists and data in it.
-Rules:
-- Copy text and numbers exactly. Do not invent, guess or skip anything.
-- Keep the original column order and row order.
-- Write numbers as plain JSON numbers (no currency symbols or thousands separators).
-  If there is a currency or unit, put it in the column header.
-- Keep dates and codes as text exactly as shown.
-- If the image has several tables, make one sheet per table.
-- If there is no clear table, organise the content into sensible columns.
-Reply ONLY with JSON in this shape:
-{"sheets":[{"name":"Sheet name","headers":["Col1","Col2"],"rows":[["a",1],["b",2]]}]}"""
 
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+st.set_page_config(
+    page_title="Pic2Excel AI",
+    page_icon="📊",
+    layout="wide"
+)
+
+MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-3.5-flash"
+]
+
+PROMPT = """
+You are an expert document and table extraction AI.
+
+Carefully inspect the uploaded image.
+
+Extract ALL visible:
+- Tables
+- Lists
+- Receipts
+- Numbers
+- Headings
+- Rows and columns
+
+RULES:
+1. Copy text and numbers exactly.
+2. Never invent missing information.
+3. Preserve original row and column order.
+4. Preserve leading zeros in codes and identifiers.
+5. Keep dates as text exactly as shown.
+6. Use JSON numbers for genuine numerical values.
+7. Put currency and units in column headers.
+8. Create a separate sheet for each distinct table.
+9. If there is no table, organise the content logically.
+10. Do not silently guess unclear characters.
+
+Return ONLY valid JSON in this format:
+
+{
+  "sheets": [
+    {
+      "name": "Sheet1",
+      "headers": ["Name", "Age"],
+      "rows": [
+        ["Daniel", 17],
+        ["John", 20]
+      ]
+    }
+  ]
+}
+"""
+
+
+# ==========================================
+# GEMINI EXTRACTION
+# ==========================================
 
 def extract(image):
-    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"], http_options=types.HttpOptions(timeout=90000))
+
+    api_key = st.secrets.get("GEMINI_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "Gemini API key is missing. "
+            "Add GEMINI_API_KEY to Streamlit secrets."
+        )
+
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=90000)
+    )
+
+    preferred_model = st.secrets.get(
+        "GEMINI_MODEL",
+        MODELS[0]
+    )
+
+    models = list(dict.fromkeys(
+        [preferred_model] + MODELS
+    ))
+
     last_error = None
-    for model in MODELS:
+
+    for model in models:
+
         try:
+
             response = client.models.generate_content(
                 model=model,
                 contents=[image, PROMPT],
                 config=types.GenerateContentConfig(
-                    response_mime_type="application/json", temperature=0
-                ),
+                    response_mime_type="application/json",
+                    temperature=0
+                )
             )
-            data = json.loads(response.text)
-            if not data.get("sheets"):
-                raise ValueError("No data found in the image.")
-            return data
-        except Exception as e:
-            last_error = e
-    raise last_error
 
+            if not response.text:
+                raise ValueError("Gemini returned an empty response.")
+
+            data = json.loads(response.text)
+
+            if not isinstance(data, dict):
+                raise ValueError("Invalid JSON structure.")
+
+            sheets = data.get("sheets")
+
+            if not isinstance(sheets, list) or not sheets:
+                raise ValueError("No tables were detected.")
+
+            for sheet in sheets:
+
+                if not isinstance(sheet, dict):
+                    raise ValueError("Invalid sheet data.")
+
+                headers = sheet.get("headers", [])
+                rows = sheet.get("rows", [])
+
+                if not isinstance(headers, list):
+                    raise ValueError("Invalid column headers.")
+
+                if not isinstance(rows, list):
+                    raise ValueError("Invalid table rows.")
+
+                if not headers and not rows:
+                    raise ValueError("An empty table was detected.")
+
+                for row in rows:
+                    if not isinstance(row, list):
+                        raise ValueError("Invalid table row.")
+
+            return data
+
+        except Exception as error:
+            last_error = error
+
+    raise RuntimeError(
+        f"All Gemini models failed. Last error: {last_error}"
+    )
+
+
+# ==========================================
+# HEADER CLEANING
+# ==========================================
 
 def unique_headers(headers):
-    seen, out = {}, []
-    for n, h in enumerate(headers, 1):
-        h = str(h).strip() or f"Column {n}"
-        if h in seen:
-            seen[h] += 1
-            h = f"{h} ({seen[h]})"
-        else:
-            seen[h] = 1
-        out.append(h)
-    return out
 
+    seen = {}
+    output = []
+
+    for index, header in enumerate(headers, 1):
+
+        header = str(header).strip()
+
+        if not header:
+            header = f"Column {index}"
+
+        original = header
+        count = seen.get(original, 0) + 1
+        seen[original] = count
+
+        if count > 1:
+            header = f"{original} ({count})"
+
+        output.append(header)
+
+    return output
+
+
+# ==========================================
+# DATAFRAME CREATION
+# ==========================================
 
 def make_df(sheet):
+
     headers = list(sheet.get("headers") or [])
-    rows = [list(r) for r in (sheet.get("rows") or [])]
-    width = max([len(headers)] + [len(r) for r in rows])
-    headers = unique_headers(headers + [""] * (width - len(headers)))
-    fixed = []
-    for r in rows:
-        r = r + [None] * (width - len(r))
-        fixed.append(["" if v is None else str(v) for v in r])
-    return pd.DataFrame(fixed, columns=headers)
+    rows = [list(row) for row in (sheet.get("rows") or [])]
+
+    width = max(
+        [len(headers)] + [len(row) for row in rows] + [1]
+    )
+
+    headers += [""] * (width - len(headers))
+
+    headers = unique_headers(headers)
+
+    fixed_rows = []
+
+    for row in rows:
+
+        row = row + [None] * (width - len(row))
+
+        fixed_rows.append([
+            "" if value is None else str(value)
+            for value in row
+        ])
+
+    return pd.DataFrame(
+        fixed_rows,
+        columns=headers
+    )
 
 
-def to_cell(v):
-    if v is None or (not isinstance(v, str) and pd.isna(v)):
+# ==========================================
+# EXCEL VALUE CONVERSION
+# ==========================================
+
+def to_cell(value):
+
+    if value is None:
         return None
-    v = str(v).strip()
-    if v == "":
-        return None
-    digits = v.lstrip("-")
-    if re.fullmatch(r"-?\d+", v) and not (len(digits) > 1 and digits.startswith("0")):
-        return int(v)
-    if re.fullmatch(r"-?\d+\.\d+", v):
-        return float(v)
-    return v
 
+    if not isinstance(value, str):
+
+        if pd.isna(value):
+            return None
+
+    value = str(value).strip()
+
+    if not value:
+        return None
+
+    # Preserve identifiers with leading zeros.
+    digits = value.lstrip("-")
+
+    if re.fullmatch(r"-?\d+", value):
+
+        if len(digits) > 1 and digits.startswith("0"):
+            return value
+
+        return int(value)
+
+    if re.fullmatch(r"-?\d+\.\d+", value):
+        return float(value)
+
+    # Prevent extracted text from becoming an Excel formula.
+    if value.startswith("="):
+        return "'" + value
+
+    return value
+
+
+# ==========================================
+# UNIQUE EXCEL SHEET NAMES
+# ==========================================
+
+def unique_sheet_name(name, used, index):
+
+    name = str(name or f"Sheet{index}")
+
+    name = re.sub(r'[\[\]:*?/\\]', "_", name)
+
+    name = name.strip().strip("'")
+
+    if not name:
+        name = f"Sheet{index}"
+
+    base = name[:31]
+    candidate = base
+    count = 1
+
+    while candidate.lower() in used:
+
+        suffix = f"_{count}"
+
+        candidate = (
+            base[:31 - len(suffix)] + suffix
+        )
+
+        count += 1
+
+    used.add(candidate.lower())
+
+    return candidate
+
+
+# ==========================================
+# EXCEL GENERATOR
+# ==========================================
 
 def build_excel(sheets):
+
     wb = Workbook()
+
     wb.remove(wb.active)
-    thin = Side(style="thin", color="BFBFBF")
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
-    head_fill = PatternFill("solid", start_color="1F4E78")
-    for i, s in enumerate(sheets, 1):
-        name = "".join(c for c in str(s["name"] or "") if c not in '[]:*?/\\')[:31]
-        ws = wb.create_sheet(name or f"Sheet{i}")
-        df = s["df"]
+
+    thin = Side(
+        style="thin",
+        color="BFBFBF"
+    )
+
+    border = Border(
+        left=thin,
+        right=thin,
+        top=thin,
+        bottom=thin
+    )
+
+    header_fill = PatternFill(
+        "solid",
+        start_color="1F4E78"
+    )
+
+    alternate_fill = PatternFill(
+        "solid",
+        start_color="EAF2F8"
+    )
+
+    used_names = set()
+
+    for index, sheet in enumerate(sheets, 1):
+
+        name = unique_sheet_name(
+            sheet.get("name"),
+            used_names,
+            index
+        )
+
+        ws = wb.create_sheet(name)
+
+        df = sheet["df"]
+
+        # Write column headings.
         ws.append(list(df.columns))
+
+        # Write data.
         for row in df.itertuples(index=False):
-            ws.append([to_cell(v) for v in row])
+
+            ws.append([
+                to_cell(value)
+                for value in row
+            ])
+
+        last_row = ws.max_row
+        last_column = ws.max_column
+
+        # Format headings.
         for cell in ws[1]:
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = head_fill
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+            cell.font = Font(
+                bold=True,
+                color="FFFFFF",
+                size=11
+            )
+
+            cell.fill = header_fill
+
+            cell.alignment = Alignment(
+                horizontal="center",
+                vertical="center",
+                wrap_text=True
+            )
+
+        ws.row_dimensions[1].height = 25
+
+        # Format rows and alternating colours.
+        for row_number in range(2, last_row + 1):
+
+            for cell in ws[row_number]:
+
+                cell.border = border
+
+                cell.alignment = Alignment(
+                    vertical="center",
+                    wrap_text=True
+                )
+
+                if row_number % 2 == 0:
+                    cell.fill = alternate_fill
+
+        # Format borders on all cells.
         for row in ws.iter_rows():
+
             for cell in row:
                 cell.border = border
-        for col in ws.columns:
-            longest = max(len(str(c.value)) if c.value is not None else 0 for c in col)
-            ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(longest + 2, 10), 50)
-        ws.freeze_panes = None
-        if ws.max_row > 1:
-            ws.auto_filter.ref = ws.dimensions
-    buffer = io.BytesIO()
-    wb.save(buffer)
-    return buffer.getvalue()
 
-def build_excel(sheets):
-    wb = Workbook()
-    wb.remove(wb.active)
-    thin = Side(style="thin", color="BFBFBF")
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
-    head_fill = PatternFill("solid", start_color="1F4E78")
-    total_fill = PatternFill("solid", start_color="DDEBF7")
-    for i, s in enumerate(sheets, 1):
-        name = "".join(c for c in str(s["name"] or "") if c not in '[]:*?/\\')[:31]
-        ws = wb.create_sheet(name or f"Sheet{i}")
-        df = s["df"]
-        ws.append(list(df.columns))
-        for row in df.itertuples(index=False):
-            ws.append([to_cell(v) for v in row])
-        last = ws.max_row
-        ncols = ws.max_column
-        for cell in ws[1]:
-            cell.font = Font(bold=True, color="FFFFFF")
-            cell.fill = head_fill
-            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-        for col in ws.columns:
-            longest = max(len(str(c.value)) if c.value is not None else 0 for c in col)
-            ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(longest + 2, 10), 50)
-        if last > 1:
-            sum_cols = []
-            for c in range(1, ncols + 1):
-                vals = [ws.cell(r, c).value for r in range(2, last + 1)]
-                nums = [v for v in vals if v is not None]
-                is_num = len(nums) > 0 and all(isinstance(v, (int, float)) for v in nums)
-                is_serial = vals == list(range(1, len(vals) + 1))
-                if is_num and not is_serial:
-                    sum_cols.append(c)
-            if sum_cols:
-                t = last + 1
-                others = [c for c in range(1, ncols + 1) if c not in sum_cols]
-                if others:
-                    ws.cell(t, others[0], "TOTAL")
-                for c in sum_cols:
-                    letter = get_column_letter(c)
-                    ws.cell(t, c, f"=SUM({letter}2:{letter}{last})")
-                    has_float = any(isinstance(ws.cell(r, c).value, float) for r in range(2, last + 1))
-                    fmt = "#,##0.00" if has_float else "#,##0"
-                    for r in range(2, t + 1):
-                        ws.cell(r, c).number_format = fmt
-                    width = ws.column_dimensions[letter].width or 10
-                    ws.column_dimensions[letter].width = max(width, 16)
-                for c in range(1, ncols + 1):
-                    cell = ws.cell(t, c)
-                    cell.font = Font(bold=True)
-                    cell.fill = total_fill
-        for row in ws.iter_rows():
-            for cell in row:
-                cell.border = border
-        ws.freeze_panes = None
-        if last > 1:
-            ws.auto_filter.ref = f"A1:{get_column_letter(ncols)}{last}"
+        # Automatic column widths.
+        for column in ws.columns:
+
+            longest = max(
+                len(str(cell.value))
+                if cell.value is not None else 0
+                for cell in column
+            )
+
+            letter = get_column_letter(
+                column[0].column
+            )
+
+            ws.column_dimensions[letter].width = min(
+                max(longest + 3, 12),
+                45
+            )
+
+        # Freeze header row.
+        ws.freeze_panes = "A2"
+
+        # Enable filtering.
+        if last_row > 1 and last_column > 0:
+
+            ws.auto_filter.ref = (
+                f"A1:{get_column_letter(last_column)}{last_row}"
+            )
+
+    # Create downloadable Excel file.
     buffer = io.BytesIO()
+
     wb.save(buffer)
+
+    buffer.seek(0)
+
     return buffer.getvalue()
 
 
-st.set_page_config(page_title="Image to Excel", page_icon="📊")
-st.title("📊 Image to Excel")
-st.write("Upload a photo or screenshot of a table, list, receipt or notes.")
+# ==========================================
+# MAIN APPLICATION
+# ==========================================
 
-file = st.file_uploader("Choose an image", type=["png", "jpg", "jpeg", "webp"])
+st.title("📊 Pic2Excel AI")
 
-if file:
-    key = f"{file.name}-{file.size}"
-    if st.session_state.get("file_key") != key:
+st.write(
+    "Transform images, receipts, tables and documents "
+    "into editable Excel spreadsheets using AI."
+)
+
+st.caption(
+    "Upload an image → AI extraction → Edit → Download Excel"
+)
+
+uploaded_file = st.file_uploader(
+    "Choose an image",
+    type=["png", "jpg", "jpeg", "webp"]
+)
+
+
+if uploaded_file:
+
+    file_key = (
+        f"{uploaded_file.name}-{uploaded_file.size}"
+    )
+
+    if st.session_state.get("file_key") != file_key:
+
         st.session_state.pop("result", None)
-        st.session_state["file_key"] = key
 
-    image = ImageOps.exif_transpose(Image.open(file)).convert("RGB")
-    image.thumbnail((2400, 2400))
-    st.image(image)
+        st.session_state.pop("run", None)
 
-    if st.button("Convert to Excel", type="primary"):
-        with st.spinner("Reading your image..."):
+        st.session_state["file_key"] = file_key
+
+    try:
+
+        image = ImageOps.exif_transpose(
+            Image.open(uploaded_file)
+        ).convert("RGB")
+
+        image.thumbnail((2400, 2400))
+
+        st.image(
+            image,
+            caption="Uploaded image",
+            use_container_width=True
+        )
+
+    except Exception as error:
+
+        st.error(f"Could not open image: {error}")
+
+        st.stop()
+
+    if st.button(
+        "✨ Convert to Excel",
+        type="primary",
+        use_container_width=True
+    ):
+
+        with st.spinner(
+            "AI is reading your image. Please wait..."
+        ):
+
             try:
-                st.session_state["result"] = extract(image)
-                st.session_state["run"] = st.session_state.get("run", 0) + 1
-            except Exception as e:
-                st.error(f"Could not read the image: {e}")
+
+                result = extract(image)
+
+                st.session_state["result"] = result
+
+                st.session_state["run"] = (
+                    st.session_state.get("run", 0) + 1
+                )
+
+                st.success("Extraction completed!")
+
+            except Exception as error:
+
+                st.error(
+                    f"Conversion failed: {error}"
+                )
+
+
+    # ======================================
+    # DISPLAY AND EDIT EXTRACTED TABLES
+    # ======================================
 
     if "result" in st.session_state:
-        st.success("Check the table below. You can fix any cell, then download.")
-        edited = []
-        for i, s in enumerate(st.session_state["result"]["sheets"]):
-            st.subheader(s.get("name") or f"Sheet {i + 1}")
-            df = st.data_editor(
-                make_df(s),
-                num_rows="dynamic",
-                key=f"sheet_{st.session_state['run']}_{i}",
-            )
-            edited.append({"name": s.get("name"), "df": df})
-        st.download_button(
-            "⬇️ Download Excel file",
-            data=build_excel(edited),
-            file_name="converted.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+
+        st.success(
+            "Review your extracted data. "
+            "You can edit cells before downloading."
         )
+
+        edited_sheets = []
+
+        for index, sheet in enumerate(
+            st.session_state["result"]["sheets"]
+        ):
+
+            sheet_name = sheet.get(
+                "name",
+                f"Sheet{index + 1}"
+            )
+
+            st.subheader(sheet_name)
+
+            df = make_df(sheet)
+
+            edited_df = st.data_editor(
+                df,
+                num_rows="dynamic",
+                use_container_width=True,
+                key=(
+                    f"sheet_{st.session_state['run']}_{index}"
+                )
+            )
+
+            edited_sheets.append({
+                "name": sheet_name,
+                "df": edited_df
+            })
+
+        # ==================================
+        # DOWNLOAD
+        # ==================================
+
+        try:
+
+            excel_file = build_excel(edited_sheets)
+
+            st.download_button(
+                label="⬇️ Download Excel file",
+                data=excel_file,
+                file_name="Pic2Excel_Converted.xlsx",
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "spreadsheetml.sheet"
+                ),
+                type="primary",
+                use_container_width=True
+            )
+
+        except Exception as error:
+
+            st.error(
+                f"Could not create Excel file: {error}"
+            )
+
+
+# ==========================================
+# FOOTER
+# ==========================================
+
 st.divider()
-st.caption("© 2026 Created by Daniel Oche Adams")
+
+st.caption(
+    "Pic2Excel AI | Created by Daniel Oche Adams"
+)
+
+st.caption(
+    "Powered by Google Gemini, Streamlit and OpenPyXL."
+)
+
